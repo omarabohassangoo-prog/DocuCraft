@@ -4,7 +4,7 @@ import type { Server } from 'http';
 import crypto from 'crypto';
 import { createApiApp } from '../src/server/app.ts';
 import { dbStore } from '../src/server/core/db.ts';
-import { encryptSecret, decryptSecret, generateTotpSecret, computeTotpCode, verifyTotpCode } from '../src/server/core/crypto.ts';
+import { encryptSecret, decryptSecret, generateTotpSecret, computeTotpCode, verifyTotpCode, sha256 } from '../src/server/core/crypto.ts';
 
 let server: Server;
 let baseUrl = '';
@@ -43,6 +43,108 @@ async function api<T = Record<string, unknown>>(
 }
 
 describe('Ufuq Multi-Vendor Commerce End-to-End Verification', () => {
+  it('persists failed password-reset attempts and locks the OTP after five guesses', async () => {
+    const user = dbStore.snapshot().users.find((candidate) => candidate.user_type === 'customer');
+    expect(user).toBeDefined();
+    const otpId = crypto.randomUUID();
+    await dbStore.withTransaction((db) => {
+      db.otp_verifications.push({
+        id: otpId,
+        tenant_id: user!.tenant_id,
+        user_id: user!.id,
+        channel: 'email',
+        purpose: 'reset_password',
+        target: user!.email,
+        code_hash: sha256('123456'),
+        attempts: 0,
+        expires_at: new Date(Date.now() + 60_000).toISOString(),
+        verified_at: null,
+        created_at: new Date().toISOString(),
+      });
+    });
+
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const result = await api('/api/v1/auth/password/reset', {
+          method: 'POST',
+          body: JSON.stringify({ email: user!.email, code: '000000', new_password: 'ReplacementPass123!' }),
+        });
+        expect(result.status).toBe(400);
+      }
+      expect(dbStore.snapshot().otp_verifications.find((otp) => otp.id === otpId)?.attempts).toBe(5);
+      const locked = await api('/api/v1/auth/password/reset', {
+        method: 'POST',
+        body: JSON.stringify({ email: user!.email, code: '123456', new_password: 'ReplacementPass123!' }),
+      });
+      expect(locked.status).toBe(429);
+      expect(locked.json.code).toBe('OTP_LOCKED');
+    } finally {
+      await dbStore.withTransaction((db) => {
+        db.otp_verifications = db.otp_verifications.filter((otp) => otp.id !== otpId);
+      });
+    }
+  });
+
+  it('rejects checkout idempotency keys owned by another customer', async () => {
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const registration = await api<{ accessToken: string; user: { tenant_id: string } }>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        full_name: 'Idempotency Isolation',
+        email: `idem-${suffix}@example.com`,
+        password: 'StrongPassword123!',
+        account_type: 'customer',
+      }),
+    });
+    expect(registration.status).toBe(201);
+    const tenantId = registration.json.data!.user.tenant_id;
+    const order = dbStore.snapshot().orders.find((candidate) => candidate.tenant_id === tenantId);
+    expect(order).toBeDefined();
+
+    const idempotencyKey = `cross-user-${suffix}`;
+    const transactionId = crypto.randomUUID();
+    await dbStore.withTransaction((db) => {
+      db.payment_transactions.push({
+        id: transactionId,
+        tenant_id: tenantId,
+        order_id: order!.id,
+        gateway: 'stripe',
+        gateway_tx_id: null,
+        idempotency_key: idempotencyKey,
+        amount: order!.grand_total,
+        currency: order!.currency,
+        status: 'initiated',
+        webhook_payload: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      });
+    });
+
+    try {
+      const retry = await api('/api/v1/checkout/initiate', {
+        method: 'POST',
+        token: registration.json.data!.accessToken,
+        body: JSON.stringify({
+          gateway: 'stripe',
+          idempotency_key: idempotencyKey,
+          shipping_address: {
+            full_name: 'Idempotency Isolation',
+            phone: '+966500000000',
+            city: 'Riyadh',
+            street: 'King Fahd Road',
+            postal_code: '12214',
+          },
+        }),
+      });
+      expect(retry.status).toBe(409);
+      expect(retry.json.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+    } finally {
+      await dbStore.withTransaction((db) => {
+        db.payment_transactions = db.payment_transactions.filter((transaction) => transaction.id !== transactionId);
+      });
+    }
+  });
+
   it('serves health readiness, OpenAPI 3.1 docs, sitemap.xml, and robots.txt', async () => {
     const ready = await fetch(`${baseUrl}/api/v1/health/ready`);
     expect(ready.status).toBe(200);

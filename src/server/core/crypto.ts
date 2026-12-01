@@ -5,16 +5,19 @@ const EPHEMERAL_JWT_SECRET = crypto.randomBytes(32).toString('hex');
 const EPHEMERAL_ENC_KEY = crypto.randomBytes(32);
 
 function getJwtSecret(): string {
-  return (
-    process.env.JWT_ACCESS_SECRET ||
-    process.env.JWT_SECRET ||
-    process.env.AUTH_SECRET ||
-    EPHEMERAL_JWT_SECRET
-  );
+  const configuredSecret =
+    process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET || process.env.AUTH_SECRET;
+  if (!configuredSecret && process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_ACCESS_SECRET (or AUTH_SECRET) must be configured in production.');
+  }
+  return configuredSecret || EPHEMERAL_JWT_SECRET;
 }
 
 function getMasterKey(tenantId: string): Buffer {
   const envKey = process.env.ENCRYPTION_MASTER_KEY || process.env.ENCRYPTION_KEY;
+  if ((!envKey || envKey.length < 16) && process.env.NODE_ENV === 'production') {
+    throw new Error('ENCRYPTION_MASTER_KEY must be configured with at least 16 characters in production.');
+  }
   const baseKey = envKey && envKey.length >= 16
     ? crypto.createHash('sha256').update(envKey).digest()
     : EPHEMERAL_ENC_KEY;

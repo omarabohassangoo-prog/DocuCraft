@@ -301,8 +301,18 @@ commerceRouter.post('/checkout/initiate', requireAuth, async (req, res, next) =>
         (p) => p.idempotency_key === idempotencyKey && p.tenant_id === authReq.tenantId
       );
       if (existingTx) {
-        const existingOrder = db.orders.find((o) => o.id === existingTx.order_id);
-        return { order: existingOrder!, suborders: [], transaction: existingTx, reused: true, reservedItems: [] as { variant_id: string; quantity: number }[] };
+        const existingOrder = db.orders.find(
+          (order) => order.id === existingTx.order_id && order.tenant_id === authReq.tenantId
+        );
+        if (!existingOrder || existingOrder.customer_id !== authReq.authUser!.id) {
+          throw new AppError({
+            status: 409,
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            message: 'This checkout key cannot be reused for another customer.',
+          });
+        }
+        const existingSuborders = db.vendor_suborders.filter((suborder) => suborder.order_id === existingOrder.id);
+        return { order: existingOrder, suborders: existingSuborders, transaction: existingTx, reused: true, reservedItems: [] as { variant_id: string; quantity: number }[] };
       }
 
       const cart = resolveCart(db, authReq);
