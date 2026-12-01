@@ -552,6 +552,10 @@ authRouter.post('/password/forgot', async (req, res, next) => {
 authRouter.post('/password/reset', async (req, res, next) => {
   try {
     const authReq = req as AuthRequest;
+    const rl = cacheStore.checkRateLimit(`rl:password-reset:${req.ip}`, 10, 300);
+    if (!rl.allowed) {
+      throw new AppError({ status: 429, code: 'RATE_LIMITED', message: 'Too many password reset attempts. Request a new code later.' });
+    }
     const { email, code, new_password } = z
       .object({
         email: z.string().email(),
@@ -563,13 +567,11 @@ authRouter.post('/password/reset', async (req, res, next) => {
     const normalizedEmail = email.trim().toLowerCase();
     const now = Date.now();
 
-    const updatedUserId = await dbStore.withTransaction((db) => {
+    const resetResult = await dbStore.withTransaction((db) => {
       const user = db.users.find(
         (u) => u.tenant_id === authReq.tenantId && u.email.toLowerCase() === normalizedEmail
       );
-      if (!user) {
-        throw new AppError({ status: 400, code: 'INVALID_RESET_CODE', message: 'Invalid or expired recovery code.' });
-      }
+      if (!user) return { error: 'INVALID_RESET_CODE' as const };
 
       const otp = [...db.otp_verifications]
         .reverse()
@@ -582,15 +584,17 @@ authRouter.post('/password/reset', async (req, res, next) => {
         );
 
       if (!otp || new Date(otp.expires_at).getTime() < now) {
-        throw new AppError({ status: 400, code: 'INVALID_RESET_CODE', message: 'Recovery code is invalid or expired.' });
+        return { error: 'INVALID_RESET_CODE' as const };
       }
       if (otp.attempts >= 5) {
-        throw new AppError({ status: 429, code: 'OTP_LOCKED', message: 'Too many invalid attempts. Request a new code.' });
+        return { error: 'OTP_LOCKED' as const };
       }
 
       otp.attempts += 1;
-      if (otp.code_hash !== sha256(code)) {
-        throw new AppError({ status: 400, code: 'INVALID_RESET_CODE', message: 'Invalid 6-digit recovery code.' });
+      const submittedHash = Buffer.from(sha256(code));
+      const storedHash = Buffer.from(otp.code_hash);
+      if (submittedHash.length !== storedHash.length || !crypto.timingSafeEqual(submittedHash, storedHash)) {
+        return { error: 'INVALID_RESET_CODE' as const };
       }
 
       otp.verified_at = new Date().toISOString();
@@ -604,8 +608,19 @@ authRouter.post('/password/reset', async (req, res, next) => {
         }
       });
 
-      return user.id;
+      return { userId: user.id };
     });
+
+    if ('error' in resetResult) {
+      throw new AppError({
+        status: resetResult.error === 'OTP_LOCKED' ? 429 : 400,
+        code: resetResult.error === 'OTP_LOCKED' ? 'OTP_LOCKED' : 'INVALID_RESET_CODE',
+        message: resetResult.error === 'OTP_LOCKED'
+          ? 'Too many invalid attempts. Request a new code.'
+          : 'Invalid or expired recovery code.',
+      });
+    }
+    const updatedUserId = resetResult.userId;
 
     await recordAuditLog({
       tenantId: authReq.tenantId,
@@ -631,13 +646,7 @@ authRouter.post('/role-preview', requireAuth, async (req, res, next) => {
       .parse(req.body);
 
     const db = dbStore.snapshot();
-    // Only super_admin or an admin-originated session can use role-preview
-    const currentSession = db.user_sessions.find((s) => s.id === authReq.sessionId);
-    const isAdminSession =
-      authReq.authUser!.user_type === 'super_admin' ||
-      currentSession?.user_agent.includes('admin-preview');
-
-    if (!isAdminSession) {
+    if (authReq.authUser!.user_type !== 'super_admin') {
       throw new AppError({ status: 403, code: 'FORBIDDEN', message: 'Only Super Admin sessions may inspect role views' });
     }
 
@@ -736,10 +745,13 @@ authRouter.get('/sidebar', requireAuth, (req, res, next) => {
       });
     }
 
+    const menuTenantId = user.user_type === 'super_admin'
+      ? db.users.find((candidate) => candidate.id === user.id)?.tenant_id || authReq.tenantId
+      : authReq.tenantId;
     const items = db.sidebar_menus
       .filter(
         (m) =>
-          m.tenant_id === authReq.tenantId &&
+          m.tenant_id === menuTenantId &&
           m.dashboard_scope === requestedScope &&
           m.is_active &&
           (user.user_type === 'super_admin' || user.permissions.includes(m.required_permission))
