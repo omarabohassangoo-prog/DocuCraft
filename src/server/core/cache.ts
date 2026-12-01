@@ -68,6 +68,24 @@ class TenantCacheStore {
     }
   }
 
+  public async consume<T>(key: string): Promise<T | null> {
+    if (this.redis && this.redisConnected) {
+      try {
+        const raw = await this.redis.getdel(key);
+        this.store.delete(key);
+        return raw ? (JSON.parse(raw) as T) : null;
+      } catch {
+        this.store.delete(key);
+        return null;
+      }
+    }
+
+    const entry = this.store.get(key);
+    this.store.delete(key);
+    if (!entry || Date.now() > entry.expiresAt) return null;
+    return entry.value as T;
+  }
+
   public invalidatePrefix(prefix: string): void {
     for (const k of this.store.keys()) {
       if (k.startsWith(prefix)) {
