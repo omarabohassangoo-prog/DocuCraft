@@ -4,6 +4,7 @@ import type { Server } from 'http';
 import crypto from 'crypto';
 import { createApiApp } from '../src/server/app.ts';
 import { dbStore } from '../src/server/core/db.ts';
+import { cacheStore } from '../src/server/core/cache.ts';
 import { encryptSecret, decryptSecret, generateTotpSecret, computeTotpCode, verifyTotpCode, sha256 } from '../src/server/core/crypto.ts';
 
 let server: Server;
@@ -43,6 +44,14 @@ async function api<T = Record<string, unknown>>(
 }
 
 describe('Ufuq Multi-Vendor Commerce End-to-End Verification', () => {
+  it('consumes an MFA challenge only once', async () => {
+    const key = `mfa:test-${crypto.randomUUID()}`;
+    cacheStore.set(key, { userId: 'test-user', tenantId: 'test-tenant' }, 60);
+
+    expect(await cacheStore.consume(key)).toEqual({ userId: 'test-user', tenantId: 'test-tenant' });
+    expect(await cacheStore.consume(key)).toBeNull();
+  });
+
   it('persists failed password-reset attempts and locks the OTP after five guesses', async () => {
     const user = dbStore.snapshot().users.find((candidate) => candidate.user_type === 'customer');
     expect(user).toBeDefined();

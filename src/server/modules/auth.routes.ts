@@ -385,13 +385,18 @@ authRouter.post('/login', async (req, res, next) => {
 
 authRouter.post('/2fa/verify', async (req, res, next) => {
   try {
+    const rl = cacheStore.checkRateLimit(`rl:2fa-verify:${req.ip}`, 10, 300);
+    if (!rl.allowed) {
+      throw new AppError({ status: 429, code: 'RATE_LIMITED', message: 'Too many verification attempts. Please try again later.' });
+    }
+
     const { challenge_token, code } = z
-      .object({ challenge_token: z.string().min(10), code: z.string().length(6) })
+      .object({ challenge_token: z.string().min(10), code: z.string().regex(/^\d{6}$/) })
       .parse(req.body);
 
-    const challenge = cacheStore.get<{ userId: string; tenantId: string }>(`mfa:${challenge_token}`);
+    const challenge = await cacheStore.consume<{ userId: string; tenantId: string }>(`mfa:${challenge_token}`);
     if (!challenge) {
-      throw new AppError({ status: 401, code: 'CHALLENGE_EXPIRED', message: '2FA challenge expired' });
+      throw new AppError({ status: 401, code: 'CHALLENGE_EXPIRED', message: '2FA challenge expired or already used' });
     }
 
     const db = dbStore.snapshot();
